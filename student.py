@@ -3,12 +3,23 @@
 import json
 import random
 import sys
+from collections import abc
 from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
+
+
+# timm 0.3.2 imports this alias, which PyTorch 1.13 no longer provides.
+try:
+    import torch._six as torch_six
+except ImportError:
+    pass
+else:
+    if not hasattr(torch_six, "container_abcs"):
+        torch_six.container_abcs = abc
 
 
 ROOT = Path(__file__).resolve().parent
