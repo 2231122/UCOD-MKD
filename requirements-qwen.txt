@@ -1,0 +1,7 @@
+transformers==4.49.0
+accelerate==1.11.0
+numpy==1.26.2
+Pillow==11.3.0
+requests==2.28.1
+av==16.0.1
+packaging==25.0

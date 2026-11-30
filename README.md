@@ -7,47 +7,50 @@ This repository implements a four-stage camouflaged object segmentation and stud
 3. **Stage 3** quality-tiers the SAM masks using candidate similarity, edge truncation, and fragmentation.
 4. **Stage 4** prepares BeKD-style pseudo-label, pixel-confidence, and box-exterior background supervision, then trains a COD student network.
 
-[[Pre_Map](https://drive.google.com/file/d/13TUCACDs6fNNKwMqKCWNSzvez8ftweyz/view?usp=drive_link)]
 ## Repository Layout
 
 ```text
-UCOD_MKD_Github/
+UCOD_MKD_Github_Correct/
 ├── Stage_1.py                  # Stage 1 inference script
 ├── Stage_2.py                  # Stage 2 SAM segmentation script
 ├── Stage_3.py                  # Stage 3 mask quality-tiering script
 ├── Stage_4.py                  # Stage 4 supervision-package generator
 ├── Stage_4_train.py            # Stage 4 BeKD student-training entry point
+├── evaluate.py                 # Student prediction and evaluation
+├── requirements.txt            # Stage 2–4 and evaluation dependencies
+├── requirements-qwen.txt       # Stage 1 dependencies
 ├── Qwen-Prompt/
 │   ├── Sys_prompt.txt          # System prompt
 │   └── User_prompt.txt         # User prompt template
 ├── third_party/
 │   ├── qwen-vl-utils/          # Bundled Qwen vision utilities source
-│   └── segment-anything/       # Bundled SAM source
+│   ├── segment-anything/       # Bundled SAM source
 │   └── ucod_mkd_student/       # Student-network source (no weights/data)
-├── checkpoints/                 # Place the downloaded SAM checkpoint here
+├── checkpoints/                # Place the downloaded SAM and PVT checkpoints here
 ├── Imgs_or/                    # Input images (create this directory)
 ├── Json_case1/                 # Stage 1 JSON output (created at runtime)
-└── SAM_Masks/                  # Stage 2 single- and multi-mask outputs (created at runtime)
+├── SAM_Masks/                  # Stage 2 single- and multi-mask outputs (created at runtime)
+└── Quality_Masks/              # Stage 3 retained and rejected masks (created at runtime)
 ```
 
 `User_prompt.txt` instructs the model to analyze the image scene, identify candidate animals, and return bounding boxes for camouflaged targets as JSON. `Sys_prompt.txt` instructs the model to return JSON without a Markdown code block.
 
 ## Environment Setup
 
-Python 3.10 or later and a CUDA-enabled PyTorch environment are recommended.
+Stage 1 uses Python 3.10 and a CUDA-enabled PyTorch environment. Stages 2–4 can use the separate student environment described below.
 
 ### Stage 1: Qwen2.5-VL configuration
 
 For a new Qwen environment, follow the current installation and compatibility guidance in the official [Qwen3-VL repository](https://github.com/QwenLM/Qwen3-VL) first, especially for the PyTorch, CUDA, `transformers`, and `qwen-vl-utils` versions. Although this project runs **Qwen2.5-VL**, the official Qwen documentation should be treated as the source of truth for a compatible Qwen runtime.
 
-This repository contains a development-environment reference at [environment/Qwen_environment_reference.md](environment/Qwen_environment_reference.md). It records the package versions from the local `Qwen` Conda environment, but it is not intended to replace the official setup instructions.
+Stage 1 dependencies are listed separately in `requirements-qwen.txt`. The following commands use the Qwen runtime versions checked for this project.
 
 ```bash
 conda create -n ucod-mkd python=3.10 -y
 conda activate ucod-mkd
-# Install the PyTorch/CUDA combination recommended by the official Qwen documentation.
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-pip install -r requirements.txt
+pip install torch==2.1.1 torchvision==0.16.1 \
+  --index-url https://download.pytorch.org/whl/cu121
+pip install -r requirements-qwen.txt
 ```
 
 Use the PyTorch installation command compatible with your CUDA driver and the official Qwen guidance. CPU inference is possible, but it is generally too slow and memory-intensive for batch processing.
@@ -56,9 +59,20 @@ The required Qwen vision utility and SAM source code are included under `third_p
 
 Model weights, input images, and generated outputs are intentionally excluded from version control. Place the Qwen model in a Hugging Face cache or update the Stage 1 model path, and download the SAM checkpoint before running Stage 2.
 
-For local paths outside this repository, copy `local_paths.example.py` to `local_paths.py` and set `QWEN_MODEL_PATH` and/or `SAM_CHECKPOINT_PATH`. The local file is ignored by Git. Command-line arguments such as `--model-path` and `--checkpoint` take precedence over these defaults.
+For local paths outside this repository, copy `local_paths.example.py` to `local_paths.py` and set `QWEN_MODEL_PATH`, `SAM_CHECKPOINT_PATH`, `PVT_BACKBONE_PATH`, and/or `TEST_DATA_ROOT`. The local file is ignored by Git. Command-line arguments such as `--model-path`, `--checkpoint`, `--backbone-path`, and `--test-root` take precedence over these defaults.
 
-On the first run, the script downloads `Qwen/Qwen2.5-VL-3B-Instruct` from Hugging Face. For offline use, download the model in advance and replace the model identifier in `Stage_1.py` with its local path.
+```bash
+cp local_paths.example.py local_paths.py
+```
+
+```python
+QWEN_MODEL_PATH = "/path/to/Qwen2.5-VL-3B-Instruct"
+SAM_CHECKPOINT_PATH = "/path/to/sam_vit_h_4b8939.pth"
+PVT_BACKBONE_PATH = "/path/to/pvt_v2_b4.pth"
+TEST_DATA_ROOT = "/path/to/Test"
+```
+
+With the default model identifier, the script downloads `Qwen/Qwen2.5-VL-3B-Instruct` from Hugging Face on first use. For offline use, download the model in advance and set `QWEN_MODEL_PATH` in `local_paths.py` to its local path.
 
 ## Prepare Input Data
 
@@ -82,7 +96,7 @@ By default, the script loads `Qwen/Qwen2.5-VL-3B-Instruct`, distributes the mode
 
 ### One-image demo
 
-Three small demonstration images have been placed in `Imgs_or/`. If the Qwen model has already been downloaded to a local directory, run one image with:
+After placing images in `Imgs_or/`, if the Qwen model has already been downloaded to a local directory, run one image with:
 
 ```bash
 python Stage_1.py \
@@ -99,7 +113,7 @@ This writes the resulting bounding-box JSON to `Json_case1/`. Use `--overwrite` 
 
 For a new SAM environment, follow the current installation and checkpoint guidance in the official [Segment Anything repository](https://github.com/facebookresearch/segment-anything) first, especially for the PyTorch, CUDA, checkpoint, and model-type (`vit_h`, `vit_l`, or `vit_b`) combination. This repository bundles the required SAM source code, but you still need to configure a compatible PyTorch/CUDA environment and download a checkpoint.
 
-This repository contains a development-environment reference at [environment/TF_SAM_environment_reference.md](environment/TF_SAM_environment_reference.md). It records package versions from the local `TF_SAM` Conda environment, but it is not intended to replace the official SAM setup instructions.
+Stage 2 can use the Stage 4 environment described below. Activate that environment before running Stages 2–4; `requirements.txt` includes OpenCV and Pillow.
 
 Download a SAM checkpoint from the official [Segment Anything repository](https://github.com/facebookresearch/segment-anything#model-checkpoints), then run:
 
@@ -147,7 +161,7 @@ SAM_Masks/
 
 ## Run Stage 3
 
-Stage 3 reads `SAM_Masks/multi_mask/` directly and writes one selected, merged mask per image to `Quality_Masks/High/`, `Quality_Masks/Normal/`, or `Quality_Masks/Low/`.
+Stage 3 reads `SAM_Masks/multi_mask/` directly and writes one selected, merged mask per retained image to `Quality_Masks/High/`, `Quality_Masks/Normal/`, or `Quality_Masks/Low/`.
 
 ```bash
 python Stage_3.py
@@ -159,11 +173,15 @@ For each bbox, Stage 3 first computes the mean pairwise IoU and SSIM of its thre
 - Either mean below `0.6`: **Low** quality.
 - Otherwise: inspect the selected candidate's edge-truncation count and connected-component count. Structurally valid masks are **Normal**; the remaining masks are downgraded to **Low**.
 
-The selected candidate is the one with the highest SAM predicted-IoU in its filename. For images containing multiple boxes, their selected masks are merged. Any Low-quality box makes the final merged image Low; otherwise any Normal-quality box makes it Normal. `Quality_Masks/manifest.jsonl` records the metrics, selected candidate, and tier for every box.
+The selected candidate is the one with the highest SAM predicted-IoU in its filename. For images containing multiple boxes, their selected masks are merged. Any Low-quality box makes the final merged image Low; otherwise any Normal-quality box makes it Normal.
+
+`Quality_Masks/manifest.jsonl` records the metrics, selected candidate, and tier for the retained images used by Stage 4.
 
 ## Output Format
 
 Stage 1 produces one model-generated JSON file per input image. Stage 2 produces binary PNG masks; pixels belonging to predicted foreground objects have value 255 and background pixels have value 0.
+
+[Pre_Map](https://drive.google.com/file/d/13TUCACDs6fNNKwMqKCWNSzvez8ftweyz/view?usp=drive_link)
 
 ## Run Stage 4
 
@@ -198,12 +216,12 @@ Stage_4_Data/
 
 ### Stage 4: WSCOD environment
 
-For Stage 4, first configure PyTorch and torchvision for the local CUDA driver, then install the remaining packages and resolve any final missing imports reported by the training entry point. This mirrors the practical setup of the original Scribble COD codebase rather than imposing an unnecessarily strict environment lock.
+For Stage 4, first configure PyTorch and torchvision for the local CUDA driver, then install the remaining packages from `requirements.txt`. Use a separate environment from Stage 1.
 
-The local [`wscod` environment reference](environment/WSCOD_environment_reference.md) used Python 3.7.5, `torch==1.13.1+cu117`, `torchvision==0.14.1+cu117`, `timm==0.3.2`, and `tensorboardX==2.5.1`. A representative setup is:
+The checked student environment used Python 3.7.5, `torch==1.13.1+cu117`, `torchvision==0.14.1+cu117`, `timm==0.3.2`, and `pysodmetrics==1.4.0`. A representative setup is:
 
 ```bash
-conda create -n ucod-stage4 python=3.8 -y
+conda create -n ucod-stage4 python=3.7 -y
 conda activate ucod-stage4
 # Choose the PyTorch/torchvision CUDA build compatible with this machine.
 pip install torch==1.13.1+cu117 torchvision==0.14.1+cu117 \
@@ -214,7 +232,21 @@ python Stage_4_train.py --help
 
 If the final command reports a missing module, install that named package in the same environment and rerun it. The original student-network project and its data conventions are documented in the [upstream Scribble COD repository](https://github.com/dddraxxx/Weakly-Supervised-Camouflaged-Object-Detection-with-Scribble-Annotations).
 
-Place the PVT-v2-B4 backbone checkpoint somewhere local, then run:
+Place the PVT-v2-B4 backbone checkpoint somewhere local and configure the test-data path with `TEST_DATA_ROOT` in `local_paths.py` or `--test-root`. The default test-data path is `data/Test/`:
+
+```text
+Test/
+├── CAMO/          # 250 images
+│   ├── Imgs/
+│   └── GT/
+├── CHAMELEON/     # 76 images; same Imgs/ and GT/ layout
+├── COD10K/        # 2026 images; same Imgs/ and GT/ layout
+└── NC4K/          # 4121 images; same Imgs/ and GT/ layout
+```
+
+`HCK4/` is also accepted as the NC4K directory name. Each image and GT mask must share a filename stem. COD10K is required during training; all four datasets are used for final evaluation.
+
+Then run:
 
 ```bash
 python Stage_4_train.py \
@@ -223,10 +255,38 @@ python Stage_4_train.py \
   --batch-size 8
 ```
 
-The checkpoint is recommended but optional for a smoke test. Stage 4 requires `timm` and `tensorboardX`, both listed in `requirements.txt`. Training checkpoints are written to `Stage_4_Checkpoints/`.
+The backbone checkpoint is required for training. Stage 4 requires `timm` and `pysodmetrics`, both listed in `requirements.txt`. Training checkpoints are written to `Stage_4_Checkpoints/`.
+
+Training uses `512×512` inputs, seed `2026`, and SGD with learning rate `0.001`, momentum `0.9`, weight decay `5e-4`, and Nesterov enabled. The learning rate is constant.
+
+| Tier | Loss |
+| --- | --- |
+| High | CE + L1 + MSE + Lbg |
+| Normal | 0.5 × CE + L1 + MSE + Lbg |
+| Low | 0.1 × prediction consistency L1 + Lbg |
+
+CE uses `[1−sigmoid(logits), sigmoid(logits)]` as its two-channel input. Foreground and background terms are normalized separately by their pixel counts within each image, with confidence weights applied to the numerators. The loader converts pseudo-label values `1` and `2` to binary targets for CE, L1, and MSE. Low consistency uses a detached prediction of the noisy view. Lbg supervises only bbox-exterior pixels.
+
+After every epoch, the model is evaluated on all 2026 COD10K images. Only the checkpoint with the lowest MAE is kept as `Stage_4_Checkpoints/best.pth`. The directory also contains `run_config.json`, `validation_history.json`, and `training_summary.json`. Use a new `--output-dir` for another training run.
+
+## Evaluate
+
+Evaluate the selected checkpoint with:
+
+```bash
+python evaluate.py \
+  --checkpoint Stage_4_Checkpoints/best.pth \
+  --data-dir Stage_4_Data \
+  --output-dir evaluation/best \
+  --workers 8
+```
+
+Evaluation covers CAMO, CHAMELEON, COD10K, and NC4K. Predictions are saved under `evaluation/best/predictions/`; metrics are written to `metrics.csv` and `metrics.json`. An additional COD10K group excludes filenames present in the training manifest.
+
+Both checkpoint selection and final evaluation use FP32 inference, resize logits to GT dimensions, apply sigmoid and per-image min–max normalization, then round to uint8.
 
 ## Troubleshooting
 
 - `FileNotFoundError`: Run from the repository root, ensure that `Imgs_or/` and `Json_case1/` exist, and provide a valid SAM checkpoint path for Stage 2. The prompt files must remain in `Qwen-Prompt/`.
-- Out of GPU memory: Stop other GPU workloads, use a smaller model, or reduce input image resolution.
+- Out of GPU memory: Use a GPU with sufficient free memory or reduce `--batch-size` for student training.
 - Model download failure: Check network access and Hugging Face permissions, or download the model beforehand and use a local model path.

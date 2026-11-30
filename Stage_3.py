@@ -1,9 +1,9 @@
-"""Stage 3: quality-tier the Stage 2 SAM masks using similarity and mask structure."""
+"""Stage 3: quality-tier and filter the Stage 2 SAM masks."""
 
 import argparse
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import cv2
@@ -16,6 +16,7 @@ CANDIDATE_PATTERN = re.compile(
     r"^(?P<image>.+)_box(?P<box>\d+)_candidate(?P<candidate>\d+)_iou(?P<score>[0-9.]+)\.png$"
 )
 QUALITY_ORDER = {"Low": 0, "Normal": 1, "High": 2}
+REJECTION_CATEGORIES = ("ETC_only", "FGC_only", "ETC_and_FGC")
 
 
 def parse_args():
@@ -106,18 +107,14 @@ def tier_box(candidates, args):
     average_iou, average_ssim = average_similarity(masks)
     selected_index = max(range(3), key=lambda index: candidates[index]["sam_iou"])
     selected_mask = masks[selected_index]
+    edge_count = edge_truncation_count(selected_mask, args.edge_margin, args.edge_pixels)
+    component_count = fragmentation_count(selected_mask)
 
     if average_iou > args.high_threshold and average_ssim > args.high_threshold:
         tier = "High"
-        edge_count = None
-        component_count = None
     elif average_iou < args.low_threshold or average_ssim < args.low_threshold:
         tier = "Low"
-        edge_count = None
-        component_count = None
     else:
-        edge_count = edge_truncation_count(selected_mask, args.edge_margin, args.edge_pixels)
-        component_count = fragmentation_count(selected_mask)
         if edge_count <= args.max_edge_touch and component_count <= args.max_components:
             tier = "Normal"
         else:
@@ -131,11 +128,16 @@ def tier_box(candidates, args):
         "selected_sam_iou": candidates[selected_index]["sam_iou"],
         "edge_truncation_count": edge_count,
         "fragmentation_count": component_count,
+        "etc_passed": edge_count <= args.max_edge_touch,
+        "fgc_passed": component_count <= args.max_components,
     }
 
 
 def main():
     args = parse_args()
+    cv2.setNumThreads(1)
+    if (args.output_dir / "manifest.jsonl").exists() and not args.overwrite:
+        raise FileExistsError("Output manifest already exists; use a new --output-dir or --overwrite")
     if not args.input_dir.is_dir():
         raise FileNotFoundError(f"Stage 2 multi-mask directory does not exist: {args.input_dir}")
 
@@ -143,13 +145,18 @@ def main():
         (args.output_dir / tier).mkdir(parents=True, exist_ok=True)
     manifest_path = args.output_dir / "manifest.jsonl"
     groups = group_candidates(args.input_dir)
-    manifest = []
+    manifest, rejected = [], []
 
     for image_name, boxes in groups.items():
         output_paths = [args.output_dir / tier / f"{image_name}.png" for tier in QUALITY_ORDER]
+        output_paths += [args.output_dir / "Rejected" / tier / category / f"{image_name}.png"
+                         for tier in QUALITY_ORDER for category in REJECTION_CATEGORIES]
         if not args.overwrite and any(path.exists() for path in output_paths):
-            print(f"[skip] {image_name}: output already exists")
-            continue
+            raise FileExistsError(f"Output exists for {image_name}; use --overwrite or a new --output-dir")
+        if args.overwrite:
+            for path in output_paths:
+                if path.exists():
+                    path.unlink()
 
         selected_masks = []
         box_records = []
@@ -157,13 +164,13 @@ def main():
             try:
                 selected_mask, record = tier_box(candidates, args)
             except ValueError as error:
-                print(f"[skip] {image_name}, box {box_index}: {error}")
-                continue
+                print(f"[skip] {image_name}: invalid box {box_index} ({error})")
+                break
             record["box_index"] = box_index
             selected_masks.append(selected_mask)
             box_records.append(record)
 
-        if not selected_masks:
+        if not selected_masks or len(selected_masks) != len(boxes):
             continue
         if len({mask.shape for mask in selected_masks}) != 1:
             print(f"[skip] {image_name}: selected box mask sizes do not match")
@@ -172,11 +179,33 @@ def main():
         # A composite containing any Low box is Low; otherwise Normal takes precedence over High.
         image_tier = min((record["tier"] for record in box_records), key=QUALITY_ORDER.get)
         composite_mask = np.logical_or.reduce(selected_masks).astype(np.uint8) * 255
-        cv2.imwrite(str(args.output_dir / image_tier / f"{image_name}.png"), composite_mask)
-        manifest.append({"image": image_name, "tier": image_tier, "boxes": box_records})
-        print(f"[done] {image_name}: {image_tier} ({len(box_records)} box(es))")
+        etc_failed = any(not record["etc_passed"] for record in box_records)
+        fgc_failed = any(not record["fgc_passed"] for record in box_records)
+        category = ("ETC_and_FGC" if etc_failed and fgc_failed else
+                    "ETC_only" if etc_failed else "FGC_only" if fgc_failed else "Pass")
+        passed = category == "Pass"
+        relative = (Path(image_tier) / f"{image_name}.png" if passed else
+                    Path("Rejected") / image_tier / category / f"{image_name}.png")
+        destination = args.output_dir / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if not cv2.imwrite(str(destination), composite_mask):
+            raise OSError(f"Could not write {destination}")
+        record = {"image": image_name, "tier": image_tier, "boxes": box_records,
+                  "original_tier": image_tier, "etc_fgc_passed": passed,
+                  "crosscheck_category": category, "mask_path": str(relative)}
+        (manifest if passed else rejected).append(record)
+        print(f"[done] {image_name}: {image_tier}, {category} ({len(box_records)} box(es))")
 
     manifest_path.write_text("\n".join(json.dumps(record) for record in manifest) + ("\n" if manifest else ""), encoding="utf-8")
+    (args.output_dir / "rejected_manifest.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in rejected), encoding="utf-8")
+    summary = {"retained_images": len(manifest), "rejected_images": len(rejected),
+               "retained_tier_counts": dict(Counter(record["tier"] for record in manifest)),
+               "parameters": {name: getattr(args, name) for name in
+                              ("high_threshold", "low_threshold", "edge_margin", "edge_pixels",
+                               "max_edge_touch", "max_components")}}
+    (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":

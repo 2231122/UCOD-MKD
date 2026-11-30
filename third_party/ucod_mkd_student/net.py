@@ -256,15 +256,16 @@ class Net(nn.Module):
         super(Net, self).__init__()
         self.cfg = cfg
         self.bkbone = pvt_v2_b4()
-        # The legacy project used a cwd-relative checkpoint. Stage_4_train.py
-        # supplies an explicit path and still permits a no-weight smoke test.
-        load_path = getattr(cfg, 'backbone_path', None) or './pvt_v2_b4.pth'
-        if load_path and os.path.isfile(load_path):
-            pretrained_dict = torch.load(load_path, map_location='cpu')
-            pretrained_dict = {k: v for k, v in pretrained_dict.items() if k in self.bkbone.state_dict()}
-            self.bkbone.load_state_dict(pretrained_dict)
-        else:
-            print(f'warning: PVT-v2 checkpoint not found at {load_path}; training from random initialization')
+        # Training supplies an explicit backbone path. Evaluation loads the full
+        # student checkpoint and does not need to preload the backbone.
+        if getattr(cfg, 'load_backbone', True):
+            load_path = getattr(cfg, 'backbone_path', None) or './pvt_v2_b4.pth'
+            if load_path and os.path.isfile(load_path):
+                pretrained_dict = torch.load(load_path, map_location='cpu')
+                pretrained_dict = {k: v for k, v in pretrained_dict.items() if k in self.bkbone.state_dict()}
+                self.bkbone.load_state_dict(pretrained_dict)
+            else:
+                print(f'warning: PVT-v2 checkpoint not found at {load_path}; training from random initialization')
         """by_chf:512?"""
         # self.extra=nn.ModuleList([
         #     BasicConv2d(64,64,3,padding=1),

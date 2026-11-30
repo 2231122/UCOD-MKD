@@ -28,7 +28,7 @@ def parse_args():
     parser.add_argument("--quality-dir", type=Path, default=ROOT / "Quality_Masks")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "Stage_4_Data")
     parser.add_argument("--image-mode", choices=("link", "copy", "none"), default="link",
-                        help="How to place source images under Stage4_Data/train/Imgs.")
+                        help="How to place source images under Stage_4_Data/train/Images; none keeps existing images.")
     parser.add_argument("--gaussian-sigma", type=float, default=1.0,
                         help="Gaussian smoothing for Refer/guass_weight.py-style pixel weights; 0 disables it.")
     parser.add_argument("--overwrite", action="store_true")
@@ -48,22 +48,29 @@ def candidate_groups(mask_dir):
         match = CANDIDATE_PATTERN.match(path.name)
         if match:
             data = match.groupdict()
-            groups[data["image"]][int(data["box"])][int(data["candidate"])] = path
+            candidates = groups[data["image"]][int(data["box"])]
+            index = int(data["candidate"])
+            if index in candidates:
+                raise ValueError(f"Duplicate candidate masks: {candidates[index]} and {path}")
+            candidates[index] = path
     return groups
 
 
 def find_image(image_dir, stem):
-    matches = sorted(path for path in image_dir.glob(f"{stem}.*") if path.suffix.lower() in {".jpg", ".jpeg", ".png"})
+    matches = sorted(path for path in image_dir.glob(f"{stem}.*") if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"})
     return matches[0] if matches else None
 
 
 def load_boxes(json_path, shape):
     if not json_path.exists():
-        return []
+        raise FileNotFoundError(json_path)
     data = json.loads(json_path.read_text(encoding="utf-8"))
-    records = data if isinstance(data, list) else data.get("objects", data) if isinstance(data, dict) else []
-    if isinstance(records, dict):
-        records = list(records.values())
+    if isinstance(data, dict) and "objects" in data:
+        data = data["objects"]
+    if isinstance(data, dict):
+        records = [data] if "bbox_2d" in data or "bbox" in data else list(data.values())
+    else:
+        records = data if isinstance(data, list) else []
     boxes = []
     height, width = shape
     for record in records:
@@ -72,15 +79,24 @@ def load_boxes(json_path, shape):
         box = record.get("bbox_2d", record.get("bbox"))
         if not isinstance(box, (list, tuple)) or len(box) != 4:
             continue
-        x0, y0, x1, y1 = (int(float(value)) for value in box)
-        x0, x1 = sorted((max(0, min(width, x0)), max(0, min(width, x1))))
-        y0, y1 = sorted((max(0, min(height, y0)), max(0, min(height, y1))))
+        try:
+            coordinates = [float(value) for value in box]
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(coordinates).all():
+            continue
+        x0, y0, x1, y1 = coordinates
+        # Match Stage 2: clamp coordinates and discard reversed/empty boxes.
+        x0, x1 = (int(max(0, min(width, value))) for value in (x0, x1))
+        y0, y1 = (int(max(0, min(height, value))) for value in (y0, y1))
         if x1 > x0 and y1 > y0:
             boxes.append((x0, y0, x1, y1))
     return boxes
 
 
 def copy_or_link(source, target, mode):
+    if mode == "none":
+        return
     if target.exists() or target.is_symlink():
         target.unlink()
     if mode == "link":
@@ -89,8 +105,7 @@ def copy_or_link(source, target, mode):
             return
         except OSError:
             pass
-    if mode != "none":
-        shutil.copy2(source, target)
+    shutil.copy2(source, target)
 
 
 def write_image(path, image):
@@ -100,7 +115,9 @@ def write_image(path, image):
 
 def main():
     args = parse_args()
-    for required in (args.image_dir, args.multi_mask_dir, args.quality_dir):
+    if (args.output_dir / "manifest.jsonl").exists() and not args.overwrite:
+        raise FileExistsError("Output manifest already exists; use a new --output-dir or --overwrite")
+    for required in (args.image_dir, args.json_dir, args.multi_mask_dir, args.quality_dir):
         if not required.is_dir():
             raise FileNotFoundError(required)
 
@@ -155,7 +172,11 @@ def main():
         pixel_weight = np.clip(pixel_weight, 0, 1)
 
         image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+        if image is None or image.shape[:2] != final_mask.shape:
+            raise ValueError(f"Source image and mask dimensions differ or image is unreadable: {stem}")
         boxes = load_boxes(args.json_dir / f"{stem}.json", final_mask.shape)
+        if not boxes or sorted(boxes_by_index) != list(range(1, len(boxes) + 1)):
+            raise ValueError(f"Stage 1 boxes and Stage 2 candidate groups do not match: {stem}")
         # Code-compatible labels: 1 foreground, 2 background, 0 unknown/ignore.
         pseudo = np.where(final_mask, 1, 2).astype(np.uint8)
         box_background = np.full(final_mask.shape, 2, dtype=np.uint8)
